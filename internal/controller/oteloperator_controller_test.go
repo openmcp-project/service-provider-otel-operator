@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	ctrlerrors "github.com/openmcp-project/controller-utils/pkg/errors"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
@@ -20,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -369,4 +372,42 @@ func TestTokenBinding(t *testing.T) {
 			assert.Equal(t, k8stypes.NamespacedName{Name: "kube-api-access-otel-operator-server", Namespace: instance.Namespace(tt.obj)}, binding.Secret)
 		})
 	}
+}
+
+// fluxCluster returns a cluster with a fake client that knows the Flux types, so mgr.Apply can reconcile them.
+func fluxCluster(t *testing.T, id string, objs ...client.Object) *clusters.Cluster {
+	t.Helper()
+	s := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(s))
+	require.NoError(t, sourcev1.AddToScheme(s))
+	require.NoError(t, helmv2.AddToScheme(s))
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+	return clusters.NewTestClusterFromClient(id, cl).WithRESTConfig(&rest.Config{
+		Host:            "https://" + id + ".example.com",
+		TLSClientConfig: rest.TLSClientConfig{CAData: []byte("ca")},
+	})
+}
+
+func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	obj := &apiv1alpha1.OtelOperator{}
+	obj.Name = testObjName
+	obj.Namespace = testObjNamespace
+	obj.Spec.Version = testVersion
+
+	r := &OtelOperatorReconciler{
+		OnboardingCluster: onboardingClient(obj),
+		PlatformCluster:   fluxCluster(t, "platform"),
+	}
+	pc := &apiv1alpha1.ProviderConfig{Spec: apiv1alpha1.ProviderConfigSpec{
+		Versions: []apiv1alpha1.KubeStackVersion{{Version: testVersion, ChartURL: new("oci://example.com/chart")}},
+	}}
+
+	// Flux hasn't reconciled the new HelmReleases yet, so the managed resources are not ready.
+	res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{
+		MCPCluster:      fluxCluster(t, "cp"),
+		WorkloadCluster: fluxCluster(t, "workload"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, progressCheckInterval, res.RequeueAfter)
+	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
 }

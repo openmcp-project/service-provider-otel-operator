@@ -54,7 +54,13 @@ import (
 	"github.com/openmcp-project/service-provider-otel-operator/pkg/oteloperator/secret"
 )
 
-const namespaceOtelOperator = "opentelemetry-operator-system"
+const (
+	namespaceOtelOperator = "opentelemetry-operator-system"
+
+	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
+	// Status changes of the managed resources don't trigger a reconcile, and the runtime only requeues every ~30m on its own.
+	progressCheckInterval = 10 * time.Second
+)
 
 // OtelOperatorReconciler reconciles an OtelOperator object
 type OtelOperatorReconciler struct {
@@ -94,6 +100,7 @@ func (r *OtelOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1a
 		serviceprovider.StatusReady(obj)
 	} else {
 		serviceprovider.StatusProgressing(obj, "Reconciling", pendingResourcesMessage(managedResources))
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 	}
 	return ctrl.Result{}, nil
 }
