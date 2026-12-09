@@ -212,6 +212,59 @@ func TestFluxStatusUsesFluxConditionMessage(t *testing.T) {
 	}
 }
 
+func TestFluxStatusPhases(t *testing.T) {
+	tests := []struct {
+		name       string
+		generation int64
+		conditions []metav1.Condition
+		want       apiv1alpha1.InstancePhase
+	}{
+		{
+			name: "no conditions",
+			want: apiv1alpha1.Pending,
+		},
+		{
+			name:       "ready",
+			conditions: []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue}},
+			want:       apiv1alpha1.Ready,
+		},
+		{
+			name:       "ready for an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+			want:       apiv1alpha1.Pending,
+		},
+		{
+			name: "stalled",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse},
+				{Type: meta.StalledCondition, Status: metav1.ConditionTrue},
+			},
+			want: apiv1alpha1.Failed,
+		},
+		{
+			name:       "stalled for an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, ObservedGeneration: 1},
+				{Type: meta.StalledCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+			},
+			want: apiv1alpha1.Pending,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hr := &helmv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{Generation: tt.generation},
+				Status:     helmv2.HelmReleaseStatus{Conditions: tt.conditions},
+			}
+			if got := Status(hr, apiv1alpha1.PlatformCluster).Phase; got != tt.want {
+				t.Fatalf("phase = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestManageFluxResources_NoChartPullSecret(t *testing.T) {
 	cluster := &fakeManagedCluster{ns: testTenantNS}
 	obj := &apiv1alpha1.OtelOperator{

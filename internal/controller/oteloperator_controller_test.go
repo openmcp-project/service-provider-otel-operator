@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
@@ -410,4 +411,46 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, progressCheckInterval, res.RequeueAfter)
 	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
+}
+
+func TestReadinessResult(t *testing.T) {
+	tests := []struct {
+		name             string
+		resources        []apiv1alpha1.ManagedResource
+		wantRequeueAfter time.Duration
+		wantPhase        string
+		wantReason       string
+	}{
+		{
+			name:      "all ready",
+			resources: []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Ready}},
+			wantPhase: serviceprovider.StatusPhaseReady,
+		},
+		{
+			name:             "one pending",
+			resources:        []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Pending}},
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "one stalled",
+			resources:  []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Pending}, {Phase: apiv1alpha1.Failed}},
+			wantPhase:  serviceprovider.StatusPhaseProgressing,
+			wantReason: "Stalled",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := &apiv1alpha1.OtelOperator{}
+			res := readinessResult(obj, tt.resources)
+			assert.Equal(t, tt.wantRequeueAfter, res.RequeueAfter)
+			assert.Equal(t, tt.wantPhase, obj.Status.Phase)
+			if tt.wantReason != "" {
+				cond := meta.FindStatusCondition(obj.Status.Conditions, serviceprovider.ServiceProviderConditionReady)
+				require.NotNil(t, cond)
+				assert.Equal(t, tt.wantReason, cond.Reason)
+			}
+		})
+	}
 }

@@ -195,7 +195,10 @@ func orphanUninstall() *helmv2.Uninstall {
 	return &helmv2.Uninstall{DeletionPropagation: &policy}
 }
 
-// Status indicates whether the given Flux object is terminating, pending, or ready.
+// Status indicates whether the given Flux object is terminating, pending, failed, or ready.
+// Flux stamps the generation it reconciled on each condition. Until the Ready condition carries the
+// current generation, it belongs to an older spec, so the object is pending. An object that Flux has
+// stopped retrying (Stalled=True) is failed.
 func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 	fluxObject, ok := o.(conditions.Getter)
 	if !ok {
@@ -212,10 +215,24 @@ func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 			Location: rl,
 		}
 	}
+	if ready := conditions.Get(fluxObject, meta.ReadyCondition); ready != nil && ready.ObservedGeneration != o.GetGeneration() {
+		return resources.Status{
+			Phase:    apiv1alpha1.Pending,
+			Message:  "Waiting for Flux to reconcile the latest changes",
+			Location: rl,
+		}
+	}
 	if conditions.IsReady(fluxObject) {
 		return resources.Status{
 			Phase:    apiv1alpha1.Ready,
 			Message:  fluxStatusMessage(fluxObject, "Resource is ready"),
+			Location: rl,
+		}
+	}
+	if conditions.IsStalled(fluxObject) {
+		return resources.Status{
+			Phase:    apiv1alpha1.Failed,
+			Message:  fluxStatusMessage(fluxObject, "Resource is stalled"),
 			Location: rl,
 		}
 	}
