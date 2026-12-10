@@ -14,6 +14,7 @@ import (
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/meta/testrestmapper"
@@ -413,6 +414,11 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
 }
 
+// managedResource returns a ManagedResource of the given kind and phase.
+func managedResource(kind string, phase apiv1alpha1.InstancePhase) apiv1alpha1.ManagedResource {
+	return apiv1alpha1.ManagedResource{TypedObjectReference: corev1.TypedObjectReference{Kind: kind}, Phase: phase}
+}
+
 func TestReadinessResult(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -436,6 +442,35 @@ func TestReadinessResult(t *testing.T) {
 		{
 			name:       "one stalled",
 			resources:  []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Pending}, {Phase: apiv1alpha1.Failed}},
+			wantPhase:  serviceprovider.StatusPhaseProgressing,
+			wantReason: "Stalled",
+		},
+		{
+			name: "stalled HelmRelease while the OCIRepository is pending requeues",
+			resources: []apiv1alpha1.ManagedResource{
+				managedResource(ociRepositoryKind, apiv1alpha1.Pending),
+				managedResource("HelmRelease", apiv1alpha1.Failed),
+			},
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantReason:       "Reconciling",
+		},
+		{
+			name: "stalled OCIRepository while a HelmRelease is pending doesn't requeue",
+			resources: []apiv1alpha1.ManagedResource{
+				managedResource(ociRepositoryKind, apiv1alpha1.Failed),
+				managedResource("HelmRelease", apiv1alpha1.Pending),
+			},
+			wantPhase:  serviceprovider.StatusPhaseProgressing,
+			wantReason: "Stalled",
+		},
+		{
+			name: "stalled CRD HelmRelease while the dependent HelmRelease is pending doesn't requeue",
+			resources: []apiv1alpha1.ManagedResource{
+				managedResource(ociRepositoryKind, apiv1alpha1.Ready),
+				managedResource("HelmRelease", apiv1alpha1.Failed),
+				managedResource("HelmRelease", apiv1alpha1.Pending),
+			},
 			wantPhase:  serviceprovider.StatusPhaseProgressing,
 			wantReason: "Stalled",
 		},

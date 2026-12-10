@@ -61,6 +61,8 @@ const (
 	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
 	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
 	progressCheckInterval = 10 * time.Second
+	// ociRepositoryKind is the Kind of a managed OCIRepository in status.resources.
+	ociRepositoryKind = "OCIRepository"
 )
 
 // OtelOperatorReconciler reconciles an OtelOperator object
@@ -107,9 +109,11 @@ func readinessResult(obj *apiv1alpha1.OtelOperator, resources []apiv1alpha1.Mana
 	case allResourcesReady(resources):
 		serviceprovider.StatusReady(obj)
 		return ctrl.Result{}
-	case anyResourceFailed(resources):
-		// Flux has stopped retrying, so polling won't change anything. A spec change of the OtelOperator
-		// triggers a reconcile; otherwise the runtime's default requeue checks again.
+	case anyResourceFailed(resources) && !anyOCIRepositoryPending(resources):
+		// Flux has stopped retrying, so polling won't change anything. Only a new chart from a pending
+		// OCIRepository makes helm-controller retry a stalled HelmRelease; nothing downstream clears a
+		// stalled OCIRepository or HelmRelease. A spec change of the OtelOperator triggers a reconcile;
+		// otherwise the runtime's default requeue checks again.
 		serviceprovider.StatusProgressing(obj, "Stalled", pendingResourcesMessage(resources))
 		return ctrl.Result{}
 	default:
@@ -410,6 +414,17 @@ func allResourcesReady(resources []apiv1alpha1.ManagedResource) bool {
 func anyResourceFailed(resources []apiv1alpha1.ManagedResource) bool {
 	for _, res := range resources {
 		if res.Phase == apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
+}
+
+// anyOCIRepositoryPending reports whether an OCIRepository is neither ready nor failed, i.e. may still
+// publish a new artifact.
+func anyOCIRepositoryPending(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Kind == ociRepositoryKind && res.Phase != apiv1alpha1.Ready && res.Phase != apiv1alpha1.Failed {
 			return true
 		}
 	}

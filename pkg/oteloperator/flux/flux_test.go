@@ -265,6 +265,85 @@ func TestFluxStatusPhases(t *testing.T) {
 	}
 }
 
+func TestHelmReleaseStatus(t *testing.T) {
+	const (
+		currentRevision = "0.1.0@sha256:current"
+		currentDigest   = "sha256:current"
+		previousDigest  = "sha256:previous"
+	)
+	ready := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue}}
+	stalled := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse},
+		{Type: meta.StalledCondition, Status: metav1.ConditionTrue},
+	}
+	tests := []struct {
+		name        string
+		ociRevision string
+		conditions  []metav1.Condition
+		digest      string
+		want        apiv1alpha1.InstancePhase
+	}{
+		{name: "ready for the current chart", ociRevision: currentRevision, conditions: ready, digest: currentDigest, want: apiv1alpha1.Ready},
+		{name: "ready for the previous chart", ociRevision: currentRevision, conditions: ready, digest: previousDigest, want: apiv1alpha1.Pending},
+		{name: "stalled on the current chart", ociRevision: currentRevision, conditions: stalled, digest: currentDigest, want: apiv1alpha1.Failed},
+		{name: "stalled on the previous chart", ociRevision: currentRevision, conditions: stalled, digest: previousDigest, want: apiv1alpha1.Pending},
+		{name: "OCIRepository without artifact keeps the verdict", conditions: stalled, digest: previousDigest, want: apiv1alpha1.Failed},
+		{name: "not ready", ociRevision: currentRevision, digest: currentDigest, want: apiv1alpha1.Pending},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &sourcev1.OCIRepository{}
+			if tt.ociRevision != "" {
+				repo.Status.Artifact = &meta.Artifact{Revision: tt.ociRevision}
+			}
+			hr := &helmv2.HelmRelease{
+				Status: helmv2.HelmReleaseStatus{Conditions: tt.conditions, LastAttemptedRevisionDigest: tt.digest},
+			}
+			status := helmReleaseStatus(resources.NewManagedObject(repo, resources.ManagedObjectContext{}))(hr, apiv1alpha1.PlatformCluster)
+			if status.Phase != tt.want {
+				t.Fatalf("phase = %q, want %q", status.Phase, tt.want)
+			}
+		})
+	}
+}
+
+func TestManageFluxResources_HelmReleasesCheckTheOCIRepositoryArtifact(t *testing.T) {
+	cluster := &fakeManagedCluster{ns: testTenantNS}
+	ManageFluxResources(ManageFluxResourcesParams{
+		Cluster:          cluster,
+		Obj:              &apiv1alpha1.OtelOperator{ObjectMeta: metav1.ObjectMeta{Name: testMCPName, Namespace: "default"}},
+		KubeStackVersion: apiv1alpha1.KubeStackVersion{Version: "v0.20.1"},
+	})
+	if len(cluster.objects) != 3 {
+		t.Fatalf("expected 3 objects, got %d", len(cluster.objects))
+	}
+
+	// The OCIRepository has the new chart; both HelmReleases are still ready for the previous one.
+	repo := cluster.objects[0].GetObject().(*sourcev1.OCIRepository)
+	repo.Status.Artifact = &meta.Artifact{Revision: "0.20.1@sha256:current"}
+	for _, mo := range cluster.objects[1:] {
+		hr := mo.GetObject().(*helmv2.HelmRelease)
+		hr.Status = helmv2.HelmReleaseStatus{
+			Conditions:                  []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue}},
+			LastAttemptedRevisionDigest: "sha256:previous",
+		}
+		if got := mo.GetStatus(apiv1alpha1.PlatformCluster).Phase; got != apiv1alpha1.Pending {
+			t.Errorf("%s phase = %q, want %q", hr.Name, got, apiv1alpha1.Pending)
+		}
+	}
+}
+
+func TestArtifactDigest(t *testing.T) {
+	for revision, want := range map[string]string{
+		"0.1.0@sha256:abc": "sha256:abc",
+		"sha256:abc":       "sha256:abc",
+	} {
+		if got := artifactDigest(revision); got != want {
+			t.Fatalf("artifactDigest(%q) = %q, want %q", revision, got, want)
+		}
+	}
+}
+
 func TestManageFluxResources_NoChartPullSecret(t *testing.T) {
 	cluster := &fakeManagedCluster{ns: testTenantNS}
 	obj := &apiv1alpha1.OtelOperator{
