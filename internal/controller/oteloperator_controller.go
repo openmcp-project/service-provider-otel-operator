@@ -54,7 +54,16 @@ import (
 	"github.com/openmcp-project/service-provider-otel-operator/pkg/oteloperator/secret"
 )
 
-const namespaceOtelOperator = "opentelemetry-operator-system"
+const (
+	namespaceOtelOperator = "opentelemetry-operator-system"
+
+	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
+	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
+	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
+	progressCheckInterval = 10 * time.Second
+	// ociRepositoryKind is the Kind of a managed OCIRepository in status.resources.
+	ociRepositoryKind = "OCIRepository"
+)
 
 // OtelOperatorReconciler reconciles an OtelOperator object
 type OtelOperatorReconciler struct {
@@ -90,12 +99,27 @@ func (r *OtelOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1a
 	// Only record the version once it has actually been written to the clusters, so a
 	// failed upgrade doesn't make deletion assume resources exist under the new version's config.
 	obj.Status.InstalledVersion = kubeStackVersion.DeepCopy()
-	if allResourcesReady(managedResources) {
+	return readinessResult(obj, managedResources), nil
+}
+
+// readinessResult sets the status of the OtelOperator from its managed resources and returns when to
+// check them again.
+func readinessResult(obj *apiv1alpha1.OtelOperator, resources []apiv1alpha1.ManagedResource) ctrl.Result {
+	switch {
+	case allResourcesReady(resources):
 		serviceprovider.StatusReady(obj)
-	} else {
-		serviceprovider.StatusProgressing(obj, "Reconciling", pendingResourcesMessage(managedResources))
+		return ctrl.Result{}
+	case anyResourceFailed(resources) && !anyOCIRepositoryPending(resources):
+		// Flux has stopped retrying, so polling won't change anything. Only a new chart from a pending
+		// OCIRepository makes helm-controller retry a stalled HelmRelease; nothing downstream clears a
+		// stalled OCIRepository or HelmRelease. A spec change of the OtelOperator triggers a reconcile;
+		// otherwise the runtime's default requeue checks again.
+		serviceprovider.StatusProgressing(obj, "Stalled", pendingResourcesMessage(resources))
+		return ctrl.Result{}
+	default:
+		serviceprovider.StatusProgressing(obj, "Reconciling", pendingResourcesMessage(resources))
+		return ctrl.Result{RequeueAfter: progressCheckInterval}
 	}
-	return ctrl.Result{}, nil
 }
 
 // Delete is called on every delete event
@@ -385,6 +409,26 @@ func allResourcesReady(resources []apiv1alpha1.ManagedResource) bool {
 		}
 	}
 	return true
+}
+
+func anyResourceFailed(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Phase == apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
+}
+
+// anyOCIRepositoryPending reports whether an OCIRepository is neither ready nor failed, i.e. may still
+// publish a new artifact.
+func anyOCIRepositoryPending(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Kind == ociRepositoryKind && res.Phase != apiv1alpha1.Ready && res.Phase != apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
 }
 
 func pendingResourcesMessage(resources []apiv1alpha1.ManagedResource) string {

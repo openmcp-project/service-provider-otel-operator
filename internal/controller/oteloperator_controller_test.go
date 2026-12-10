@@ -4,13 +4,17 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	ctrlerrors "github.com/openmcp-project/controller-utils/pkg/errors"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/meta/testrestmapper"
@@ -20,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -367,6 +372,120 @@ func TestTokenBinding(t *testing.T) {
 			}
 			assert.Equal(t, k8stypes.NamespacedName{Name: "otel-operator-server", Namespace: tt.wantNamespace}, binding.ServiceAccount)
 			assert.Equal(t, k8stypes.NamespacedName{Name: "kube-api-access-otel-operator-server", Namespace: instance.Namespace(tt.obj)}, binding.Secret)
+		})
+	}
+}
+
+// fluxCluster returns a cluster with a fake client that knows the Flux types, so mgr.Apply can reconcile them.
+func fluxCluster(t *testing.T, id string, objs ...client.Object) *clusters.Cluster {
+	t.Helper()
+	s := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(s))
+	require.NoError(t, sourcev1.AddToScheme(s))
+	require.NoError(t, helmv2.AddToScheme(s))
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+	return clusters.NewTestClusterFromClient(id, cl).WithRESTConfig(&rest.Config{
+		Host:            "https://" + id + ".example.com",
+		TLSClientConfig: rest.TLSClientConfig{CAData: []byte("ca")},
+	})
+}
+
+func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	obj := &apiv1alpha1.OtelOperator{}
+	obj.Name = testObjName
+	obj.Namespace = testObjNamespace
+	obj.Spec.Version = testVersion
+
+	r := &OtelOperatorReconciler{
+		OnboardingCluster: onboardingClient(obj),
+		PlatformCluster:   fluxCluster(t, "platform"),
+	}
+	pc := &apiv1alpha1.ProviderConfig{Spec: apiv1alpha1.ProviderConfigSpec{
+		Versions: []apiv1alpha1.KubeStackVersion{{Version: testVersion, ChartURL: new("oci://example.com/chart")}},
+	}}
+
+	// Flux hasn't reconciled the new HelmReleases yet, so the managed resources are not ready.
+	res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{
+		MCPCluster:      fluxCluster(t, "cp"),
+		WorkloadCluster: fluxCluster(t, "workload"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, progressCheckInterval, res.RequeueAfter)
+	assert.Equal(t, serviceprovider.StatusPhaseProgressing, obj.Status.Phase)
+}
+
+// managedResource returns a ManagedResource of the given kind and phase.
+func managedResource(kind string, phase apiv1alpha1.InstancePhase) apiv1alpha1.ManagedResource {
+	return apiv1alpha1.ManagedResource{TypedObjectReference: corev1.TypedObjectReference{Kind: kind}, Phase: phase}
+}
+
+func TestReadinessResult(t *testing.T) {
+	tests := []struct {
+		name             string
+		resources        []apiv1alpha1.ManagedResource
+		wantRequeueAfter time.Duration
+		wantPhase        string
+		wantReason       string
+	}{
+		{
+			name:      "all ready",
+			resources: []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Ready}},
+			wantPhase: serviceprovider.StatusPhaseReady,
+		},
+		{
+			name:             "one pending",
+			resources:        []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Pending}},
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "one stalled",
+			resources:  []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Pending}, {Phase: apiv1alpha1.Failed}},
+			wantPhase:  serviceprovider.StatusPhaseProgressing,
+			wantReason: "Stalled",
+		},
+		{
+			name: "stalled HelmRelease while the OCIRepository is pending requeues",
+			resources: []apiv1alpha1.ManagedResource{
+				managedResource(ociRepositoryKind, apiv1alpha1.Pending),
+				managedResource("HelmRelease", apiv1alpha1.Failed),
+			},
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantReason:       "Reconciling",
+		},
+		{
+			name: "stalled OCIRepository while a HelmRelease is pending doesn't requeue",
+			resources: []apiv1alpha1.ManagedResource{
+				managedResource(ociRepositoryKind, apiv1alpha1.Failed),
+				managedResource("HelmRelease", apiv1alpha1.Pending),
+			},
+			wantPhase:  serviceprovider.StatusPhaseProgressing,
+			wantReason: "Stalled",
+		},
+		{
+			name: "stalled CRD HelmRelease while the dependent HelmRelease is pending doesn't requeue",
+			resources: []apiv1alpha1.ManagedResource{
+				managedResource(ociRepositoryKind, apiv1alpha1.Ready),
+				managedResource("HelmRelease", apiv1alpha1.Failed),
+				managedResource("HelmRelease", apiv1alpha1.Pending),
+			},
+			wantPhase:  serviceprovider.StatusPhaseProgressing,
+			wantReason: "Stalled",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := &apiv1alpha1.OtelOperator{}
+			res := readinessResult(obj, tt.resources)
+			assert.Equal(t, tt.wantRequeueAfter, res.RequeueAfter)
+			assert.Equal(t, tt.wantPhase, obj.Status.Phase)
+			if tt.wantReason != "" {
+				cond := meta.FindStatusCondition(obj.Status.Conditions, serviceprovider.ServiceProviderConditionReady)
+				require.NotNil(t, cond)
+				assert.Equal(t, tt.wantReason, cond.Reason)
+			}
 		})
 	}
 }

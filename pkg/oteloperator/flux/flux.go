@@ -79,7 +79,7 @@ func ManageFluxResources(p ManageFluxResourcesParams) {
 		},
 		DependsOn:      []resources.ManagedObject{kubeStackOCIRepo},
 		DeletionPolicy: resources.Delete,
-		StatusFunc:     Status,
+		StatusFunc:     helmReleaseStatus(kubeStackOCIRepo),
 	})
 	p.Cluster.AddObject(crdHelmRelease)
 
@@ -119,7 +119,7 @@ func ManageFluxResources(p ManageFluxResourcesParams) {
 		},
 		DependsOn:      []resources.ManagedObject{kubeStackOCIRepo, crdHelmRelease},
 		DeletionPolicy: resources.Delete,
-		StatusFunc:     Status,
+		StatusFunc:     helmReleaseStatus(kubeStackOCIRepo),
 	})
 	p.Cluster.AddObject(workloadHelmRelease)
 }
@@ -195,7 +195,10 @@ func orphanUninstall() *helmv2.Uninstall {
 	return &helmv2.Uninstall{DeletionPropagation: &policy}
 }
 
-// Status indicates whether the given Flux object is terminating, pending, or ready.
+// Status indicates whether the given Flux object is terminating, pending, failed, or ready.
+// Flux stamps the generation it reconciled on each condition. Until the Ready condition carries the
+// current generation, it belongs to an older spec, so the object is pending. An object that Flux has
+// stopped retrying (Stalled=True) is failed.
 func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 	fluxObject, ok := o.(conditions.Getter)
 	if !ok {
@@ -212,10 +215,24 @@ func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 			Location: rl,
 		}
 	}
+	if ready := conditions.Get(fluxObject, meta.ReadyCondition); ready != nil && ready.ObservedGeneration != o.GetGeneration() {
+		return resources.Status{
+			Phase:    apiv1alpha1.Pending,
+			Message:  "Waiting for Flux to reconcile the latest changes",
+			Location: rl,
+		}
+	}
 	if conditions.IsReady(fluxObject) {
 		return resources.Status{
 			Phase:    apiv1alpha1.Ready,
 			Message:  fluxStatusMessage(fluxObject, "Resource is ready"),
+			Location: rl,
+		}
+	}
+	if conditions.IsStalled(fluxObject) {
+		return resources.Status{
+			Phase:    apiv1alpha1.Failed,
+			Message:  fluxStatusMessage(fluxObject, "Resource is stalled"),
 			Location: rl,
 		}
 	}
@@ -224,6 +241,43 @@ func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 		Message:  fluxStatusMessage(fluxObject, "Resource is not ready"),
 		Location: rl,
 	}
+}
+
+// helmReleaseStatus returns the StatusFunc for a HelmRelease that installs the chart of ociRepo. The
+// chart version is set on the OCIRepository, so a version change doesn't change the HelmRelease's
+// generation, and its Ready or Stalled condition can still belong to the previous chart. helm-controller
+// records the digest of the artifact it last attempted; until that matches the OCIRepository's current
+// artifact, the HelmRelease is pending. Without a current artifact there is nothing newer to catch up
+// to, so the HelmRelease's own verdict stands.
+func helmReleaseStatus(ociRepo resources.ManagedObject) resources.StatusFunc {
+	return func(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
+		status := Status(o, rl)
+		if status.Phase != apiv1alpha1.Ready && status.Phase != apiv1alpha1.Failed {
+			return status
+		}
+		release, ok := o.(*helmv2.HelmRelease)
+		repo, repoOK := ociRepo.GetObject().(*sourcev1.OCIRepository)
+		if !ok || !repoOK || repo.Status.Artifact == nil {
+			return status
+		}
+		if release.Status.LastAttemptedRevisionDigest != artifactDigest(repo.Status.Artifact.Revision) {
+			return resources.Status{
+				Phase:    apiv1alpha1.Pending,
+				Message:  "Waiting for Flux to apply the current chart",
+				Location: rl,
+			}
+		}
+		return status
+	}
+}
+
+// artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
+// "<tag>@<digest>" or "<digest>". helm-controller stores the same value as lastAttemptedRevisionDigest.
+func artifactDigest(revision string) string {
+	if _, digest, found := strings.Cut(revision, "@"); found {
+		return digest
+	}
+	return revision
 }
 
 func fluxStatusMessage(fluxObject conditions.Getter, fallback string) string {
