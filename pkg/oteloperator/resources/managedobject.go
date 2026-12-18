@@ -48,7 +48,11 @@ func SimpleStatus(o client.Object, rl v1alpha1.ResourceLocation) Status {
 
 // Status defines the status attributes of a ManagedObject.
 type Status struct {
-	Phase    v1alpha1.InstancePhase
+	Phase v1alpha1.InstancePhase
+	// Working reports whether Flux is still busy with this object's current generation, as opposed to
+	// having failed on it without stalling. readinessResult polls quickly while any not-ready resource
+	// is working and backs off otherwise.
+	Working  bool
 	Message  string
 	Location v1alpha1.ResourceLocation
 }

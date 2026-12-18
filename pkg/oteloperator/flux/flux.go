@@ -79,7 +79,7 @@ func ManageFluxResources(p ManageFluxResourcesParams) {
 		},
 		DependsOn:      []resources.ManagedObject{kubeStackOCIRepo},
 		DeletionPolicy: resources.Delete,
-		StatusFunc:     Status,
+		StatusFunc:     helmReleaseStatus(kubeStackOCIRepo),
 	})
 	p.Cluster.AddObject(crdHelmRelease)
 
@@ -119,7 +119,7 @@ func ManageFluxResources(p ManageFluxResourcesParams) {
 		},
 		DependsOn:      []resources.ManagedObject{kubeStackOCIRepo, crdHelmRelease},
 		DeletionPolicy: resources.Delete,
-		StatusFunc:     Status,
+		StatusFunc:     helmReleaseStatus(kubeStackOCIRepo),
 	})
 	p.Cluster.AddObject(workloadHelmRelease)
 }
@@ -195,7 +195,13 @@ func orphanUninstall() *helmv2.Uninstall {
 	return &helmv2.Uninstall{DeletionPropagation: &policy}
 }
 
-// Status indicates whether the given Flux object is terminating, pending, or ready.
+// Status indicates whether the given Flux object is terminating, pending, failed, or ready, and whether
+// Flux is still actively working on the current generation. Flux stamps the generation it reconciled on
+// each condition. Until the Ready condition carries the current generation, it belongs to an older spec, so
+// the object is pending. An object that Flux has stopped retrying (Stalled=True) is failed. Working is true
+// while Flux hasn't reached a verdict on the current generation: no Ready condition, a stale
+// observedGeneration, or Ready=Unknown (helm-controller and source-controller set Unknown while they run an
+// action). Ready=False for the current generation is a failure, so readinessResult backs off for it.
 func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 	fluxObject, ok := o.(conditions.Getter)
 	if !ok {
@@ -212,6 +218,14 @@ func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 			Location: rl,
 		}
 	}
+	if ready := conditions.Get(fluxObject, meta.ReadyCondition); ready != nil && ready.ObservedGeneration != o.GetGeneration() {
+		return resources.Status{
+			Phase:    apiv1alpha1.Pending,
+			Working:  true,
+			Message:  "Waiting for Flux to reconcile the latest changes",
+			Location: rl,
+		}
+	}
 	if conditions.IsReady(fluxObject) {
 		return resources.Status{
 			Phase:    apiv1alpha1.Ready,
@@ -219,11 +233,81 @@ func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 			Location: rl,
 		}
 	}
+	if conditions.IsStalled(fluxObject) {
+		return resources.Status{
+			Phase:    apiv1alpha1.Failed,
+			Message:  fluxStatusMessage(fluxObject, "Resource is stalled"),
+			Location: rl,
+		}
+	}
+	// Ready=False or Unknown for the current generation, not stalled. Only Unknown means Flux is busy.
+	// Reconciling=True can't tell busy from failed: Flux keeps it after a failed reconcile until one succeeds.
 	return resources.Status{
 		Phase:    apiv1alpha1.Pending,
+		Working:  conditions.IsUnknown(fluxObject, meta.ReadyCondition),
 		Message:  fluxStatusMessage(fluxObject, "Resource is not ready"),
 		Location: rl,
 	}
+}
+
+// helmReleaseStatus returns the StatusFunc for a HelmRelease that installs the chart of ociRepo. The
+// chart version is set on the OCIRepository, so a version change doesn't change the HelmRelease's
+// generation, and its Ready or Stalled condition can still belong to the previous chart. helm-controller
+// records the artifact it last attempted; until that refers to the OCIRepository's current artifact, the
+// HelmRelease is pending, and Flux's own Ready message is kept in the status message. Without a current
+// artifact there is nothing newer to catch up to, so the HelmRelease's own verdict stands.
+func helmReleaseStatus(ociRepo resources.ManagedObject) resources.StatusFunc {
+	return func(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
+		status := Status(o, rl)
+		if status.Phase != apiv1alpha1.Ready && status.Phase != apiv1alpha1.Failed {
+			return status
+		}
+		release, ok := o.(*helmv2.HelmRelease)
+		repo, repoOK := ociRepo.GetObject().(*sourcev1.OCIRepository)
+		if !ok || !repoOK || repo.Status.Artifact == nil {
+			return status
+		}
+		// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
+		if release.Status.LastAttemptedRevisionDigest == "" && conditions.IsStalled(release) {
+			return status
+		}
+		if !attemptedArtifact(release.Status.LastAttemptedRevisionDigest, repo.Status.Artifact.Revision) {
+			// The verdict belongs to an older chart; Flux still has to apply the current one, so it is working.
+			return resources.Status{
+				Phase:    apiv1alpha1.Pending,
+				Working:  true,
+				Message:  waitingForChartMessage(release),
+				Location: rl,
+			}
+		}
+		return status
+	}
+}
+
+// waitingForChartMessage returns the pending message for a HelmRelease that hasn't attempted the current
+// chart yet, with Flux's own Ready message appended when Ready is False.
+func waitingForChartMessage(release *helmv2.HelmRelease) string {
+	message := "Waiting for Flux to apply the current chart"
+	if ready := conditions.Get(release, meta.ReadyCondition); ready != nil && ready.Status == metav1.ConditionFalse && ready.Message != "" {
+		message += ": " + ready.Message
+	}
+	return message
+}
+
+// attemptedArtifact reports whether a HelmRelease's lastAttemptedRevisionDigest refers to the OCIRepository
+// artifact revision. helm-controller records only the digest part of "<tag>@<digest>" for a semver tag and the
+// whole revision for any other tag (mutateChartWithSourceRevision).
+func attemptedArtifact(lastAttemptedRevisionDigest, revision string) bool {
+	return lastAttemptedRevisionDigest == revision || lastAttemptedRevisionDigest == artifactDigest(revision)
+}
+
+// artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
+// "<tag>@<digest>" or "<digest>".
+func artifactDigest(revision string) string {
+	if _, digest, found := strings.Cut(revision, "@"); found {
+		return digest
+	}
+	return revision
 }
 
 func fluxStatusMessage(fluxObject conditions.Getter, fallback string) string {
